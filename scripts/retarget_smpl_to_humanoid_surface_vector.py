@@ -34,6 +34,7 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import external_contacts  # noqa: E402
 import hoi_scene  # noqa: E402
 import hand_body_segments  # noqa: E402
 import hand_correspondence  # noqa: E402
@@ -274,7 +275,8 @@ def cfg_get(config: dict[str, Any], dotted: str, default: Any = None) -> Any:
 
 
 def set_default(args, name: str, value: Any):
-    if getattr(args, name) is None:
+    # A key with no command-line flag (a config-only setting) is filled the same way.
+    if getattr(args, name, None) is None:
         setattr(args, name, value)
 
 
@@ -422,6 +424,15 @@ def fill_args_from_config(args):
     set_default(args, "object_contact_map_snap_threshold", solver.get("object_contact_map_snap_threshold", 0.005))
     set_default(args, "object_contact_map_max_points", solver.get("object_contact_map_max_points", 128))
     set_default(args, "object_contact_map_samples", solver.get("object_contact_map_samples", 1024))
+    # Caller-measured hand contacts (external_contacts.py): None weighs them like the inferred
+    # ones (object_contact_map_cost); 0 only reports how far the solve is from them.
+    set_default(args, "external_contact_cost", solver.get("external_contact_cost", None))
+    set_default(args, "external_contacts_replace_inferred", solver.get("external_contacts_replace_inferred", True))
+    # "patch": measured contacts held by their hand part, on the object's surface around where it
+    # touched (nearest point per iteration); "point": fixed points on the nearest slots
+    set_default(args, "external_contact_mode", solver.get("external_contact_mode", "point"))
+    set_default(args, "external_tip_cost_scale", solver.get("external_tip_cost_scale", 1.0))
+    set_default(args, "external_tip_radius_m", solver.get("external_tip_radius_m", 0.01))
     set_default(args, "retarget_object_size", solver.get("retarget_object_size", "scaled"))
     set_default(args, "retarget_scene_mode", solver.get("retarget_scene_mode", "scaled"))
     set_default(args, "true_scale_anchor", solver.get("true_scale_anchor", "root_ground"))
@@ -2191,6 +2202,24 @@ def solve_frame_body_segment_qp(
                         current_vectors = robot_points - slot_cache.points(paired_ids)
                     else:
                         current_vectors = robot_points - object_points[paired_ids]
+                    # measured contacts in patch mode: onto the nearest point of the touching
+                    # part's surface patch, re-found at this iteration's pose (external_contacts)
+                    for patch_slots, patch_tree, patch_rot, patch_pos, pad_site in object_contact_frame.get(
+                        "external_patches"
+                    ) or []:
+                        on_patch = np.isin(active, patch_slots)
+                        if not on_patch.any():
+                            continue
+                        if pad_site >= 0:
+                            # a fingertip: its pad slots move with the pad, measure the pad itself
+                            pad = np.asarray(data.site_xpos[pad_site], dtype=np.float64)
+                            current_vectors[on_patch] = pad - external_contacts.nearest_on_patch(
+                                pad[None], patch_tree, patch_rot, patch_pos
+                            )[0]
+                        else:
+                            current_vectors[on_patch] = robot_points[on_patch] - external_contacts.nearest_on_patch(
+                                robot_points[on_patch], patch_tree, patch_rot, patch_pos
+                            )
                     strength = np.clip(
                         (object_contact_threshold - target_distances[active])
                         / max(object_contact_threshold, 1e-8),
@@ -2198,6 +2227,17 @@ def solve_frame_body_segment_qp(
                         1.0,
                     )
                     row_costs = float(args.object_contact_map_cost) * strength
+                    external_weight = object_contact_frame.get("external")
+                    if external_weight is not None:
+                        # a measured contact carries its own cost (UMR's when none is set), at full
+                        # strength, scaled by the caller's per-row weight (its lead-in ramp)
+                        ext = np.asarray(external_weight, dtype=np.float64)[active]
+                        base = (
+                            float(args.object_contact_map_cost)
+                            if args.external_contact_cost is None
+                            else float(args.external_contact_cost)
+                        )
+                        row_costs = np.where(ext > 0.0, base * ext, row_costs)
                     for row, slot_id in enumerate(active):
                         jac = slot_cache.point_jacobian(int(slot_id))
                         if object_mode == "robot_slot_object":
@@ -2865,6 +2905,29 @@ def main():
         ground_z,
         scene_anchors=scene_anchors,
     )
+    external_contact_rows = None
+    if scene_mode == "true_scale" and object_contact_source is not None and args.hand_info is not None:
+        external_contact_rows = external_contacts.load(resolve_object_contact_source_dir(args))
+    if external_contact_rows is not None:
+        if vertices_scaled is None:
+            raise ValueError("measured hand contacts need the posed source mesh (an SMPL-X source)")
+        external_cost = args.external_contact_cost
+        external_contacts.inject(
+            object_contact_source,
+            external_contact_rows,
+            frame_ids,
+            source_slots,
+            vertices_scaled,
+            np.asarray(args.hand_info["side"], dtype=np.int32),
+            replace_inferred=bool(args.external_contacts_replace_inferred),
+            enforce=external_cost is None or float(external_cost) > 0.0,
+            slot_parts=np.where(
+                np.asarray(args.hand_info["side"]) >= 0, np.asarray(args.hand_info["part"]), -1
+            ),
+            mode=str(args.external_contact_mode),
+            tip_cost_scale=float(args.external_tip_cost_scale),
+            tip_radius_m=float(args.external_tip_radius_m),
+        )
     scene_body_shift = None
     if (
         scene_mode == "true_scale"
@@ -2970,6 +3033,28 @@ def main():
         template_cfg=template_cfg,
         slot_groups=hand_slot_bind_groups(model, args) if args.hand_info is not None else None,
     )
+    if object_contact_source is not None and object_contact_source.get("external_patch_mode"):
+        # measured fingertip contacts are held by the slots on the robot's own fingertip pads
+        common.set_qpos(model, data_mj, model.qpos0)
+        slot_world = common.template_points_to_world(data_mj, robot_template, np.arange(len(robot_template["geom_ids"])))
+        pad_slots, pad_sites = {}, {}
+        for side in (0, 1):
+            for finger, name in external_contacts.FINGERS.items():
+                site = mujoco.mj_name2id(
+                    model, mujoco.mjtObj.mjOBJ_SITE, f"{'lr'[side]}_rh_{name}_force_sensor_{4 if name == 'thumb' else 3}"
+                )
+                mine = np.flatnonzero(
+                    (np.asarray(args.hand_info["side"]) == side) & (np.asarray(args.hand_info["part"]) == finger)
+                )
+                if site < 0 or not len(mine):
+                    continue
+                d = np.linalg.norm(slot_world[mine] - data_mj.site_xpos[site], axis=1)
+                pad_slots[(side, finger)] = mine[np.argsort(d)[: external_contacts.TIP_SLOTS]]
+                pad_sites[(side, finger)] = site
+        print(
+            f"[HumanoidRetarget][ExternalContacts] fingertips held by their pad slots: "
+            f"{external_contacts.bind_tip_slots(object_contact_source, pad_slots, pad_sites)}"
+        )
     if use_composite_racket_contact:
         candidate_racket_ids = np.asarray(composite_racket_state["racket_slot_ids"], dtype=np.int32)
         candidate_geom_ids = np.asarray(robot_template["geom_ids"], dtype=np.int32)[candidate_racket_ids]
@@ -3123,6 +3208,9 @@ def main():
         }
         if object_contact_source.get("object_poses") is not None:
             frame["object_poses"] = object_contact_source["object_poses"][out_idx]
+        if object_contact_source.get("external_mask") is not None:
+            frame["external"] = object_contact_source["external_mask"][out_idx]
+            frame["external_patches"] = external_contacts.frame_patches(object_contact_source, out_idx)
         if interaction_mesh_frames is not None:
             frame["interaction_mesh"] = interaction_mesh_frames[out_idx]
         return frame
@@ -3287,6 +3375,27 @@ def main():
             f"jerk_p95 {raw_summary['jerk_p95']:.6g}->{filtered_summary['jerk_p95']:.6g}"
         )
 
+    def robot_slot_points(qpos, slot_ids):
+        common.set_qpos(model, data_mj, qpos)
+        return common.template_points_to_world(data_mj, robot_template, np.asarray(slot_ids, dtype=np.int32))
+
+    def robot_tip_point(qpos, side, finger):
+        """The robot fingertip pad (its distal force-sensor site) of `finger` (HAND_PARTS index)."""
+        name = external_contacts.FINGERS[int(finger)]
+        site = f"{'lr'[int(side)]}_rh_{name}_force_sensor_{4 if name == 'thumb' else 3}"
+        site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, site)
+        if site_id < 0:
+            return np.full(3, np.nan)
+        common.set_qpos(model, data_mj, qpos)
+        return np.asarray(data_mj.site_xpos[site_id], dtype=np.float64).copy()
+
+    if object_contact_source is not None and object_contact_source.get("external_grasps") and unfiltered_qpos_seq.size > 0:
+        print(
+            "[HumanoidRetarget][ExternalContacts] before_filter "
+            + external_contacts.summary(
+                external_contacts.evaluate(unfiltered_qpos_seq, object_contact_source, robot_slot_points, robot_tip_point)
+            )
+        )
     refine_iters = int(args.post_filter_refine_iters)
     contact_metrics_before_refine = None
     if scene_mode == "true_scale" and refine_iters > 0 and unfiltered_qpos_seq.size > 0:
@@ -3296,6 +3405,13 @@ def main():
             contact_metrics_before_refine = evaluate_object_contacts(
                 model, data_mj, robot_template, qpos_seq, object_contact_source, robot_object_penetration_cache
             )
+            if object_contact_source.get("external_grasps"):
+                print(
+                    "[HumanoidRetarget][ExternalContacts] before_refine "
+                    + external_contacts.summary(
+                        external_contacts.evaluate(qpos_seq, object_contact_source, robot_slot_points, robot_tip_point)
+                    )
+                )
         refined_qpos_seq = np.empty_like(qpos_seq)
         q_prev2 = None
         q_prev = None
@@ -3329,6 +3445,10 @@ def main():
         if contact_metrics_before_refine is not None:
             print(f"[HumanoidRetarget][SceneMetrics] before_refine {contact_metrics_before_refine['summary']}")
         print(f"[HumanoidRetarget][SceneMetrics] scene_mode={scene_mode} {contact_metrics['summary']}")
+    external_contact_report = None
+    if object_contact_source is not None and object_contact_source.get("external_grasps"):
+        external_contact_report = external_contacts.evaluate(qpos_seq, object_contact_source, robot_slot_points, robot_tip_point)
+        print(f"[HumanoidRetarget][ExternalContacts] {external_contacts.summary(external_contact_report)}")
 
     output_payload = {
         "qpos": qpos_seq,
@@ -3344,6 +3464,8 @@ def main():
         "ground_z": np.asarray([ground_z], dtype=np.float32),
         "zero_source_finger_pose": np.asarray([bool(args.zero_source_finger_pose)]),
     }
+    if external_contact_report is not None:
+        output_payload["external_contact_report"] = np.asarray(json.dumps(external_contact_report))
     if args.hand_info is not None:
         tips = hand_correspondence.fingertip_metrics(model, qpos_seq, joints_scaled, smpl_scale, args.hand_info)
         output_payload["hand_fingertip_names"] = np.asarray(tips["names"])

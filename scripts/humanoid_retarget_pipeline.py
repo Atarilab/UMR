@@ -46,6 +46,7 @@ RETARGET_VISUALIZATION_FIELDS = frozenset(
         "noitom_floor_y",
         "noitom_ground_offset",
         "retarget_scene_mode",
+        "external_contact_report",  # the caller-measured grasps' error (external_contacts.py)
         "object_names",
         "object_source_paths",
         "object_positions",

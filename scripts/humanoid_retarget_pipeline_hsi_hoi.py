@@ -465,7 +465,7 @@ def prepare_standard_object_collision(
         try:
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             if metadata.get("settings") == settings and metadata.get("sources") == sources:
-                return out_dir if metadata.get("decomposed") else seq_dir
+                return _with_hand_ins(seq_dir, out_dir) if metadata.get("decomposed") else seq_dir
         except Exception:
             pass
 
@@ -553,8 +553,27 @@ def prepare_standard_object_collision(
     )
     if decomposed:
         print(f"[HSIHOI][Collision] scene with convex collision pieces: {out_dir}")
-        return out_dir
+        return _with_hand_ins(seq_dir, out_dir)
     return seq_dir
+
+
+def _with_hand_ins(seq_dir: Path, scene_dir: Path) -> Path:
+    """Carry the caller's per-scene hand-ins into a rewritten scene, on every call.
+
+    The rewrite copies only each object's XML/OBJ and prop CSV, and is cached on those alone, so
+    a file the solver also reads beside the props -- the caller's measured hand contacts
+    (`external_contacts.FILENAME`) -- would otherwise never reach it, or stay stale on a cache
+    hit. A hand-in the caller no longer writes is removed.
+    """
+    from external_contacts import FILENAME  # noqa: WPS433
+
+    for name in (FILENAME,):
+        src, dst = Path(seq_dir) / name, Path(scene_dir) / name
+        if src.exists():
+            shutil.copy2(src, dst)
+        elif dst.exists():
+            dst.unlink()
+    return scene_dir
 
 
 def grail_root_for_sequence(sequence_path: Path) -> Path:
